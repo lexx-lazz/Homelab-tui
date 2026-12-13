@@ -41,6 +41,7 @@ $Global:Cmd = @{
     Shutdown  = "sudo shutdown now"
     PiholeTui = "~/.local/bin/pihole-tui"  # installed by pihole-tui/install.sh
     Pihole    = "pihole"                   # docker container name
+    ComposeDirs = "/srv/*/compose/*"       # one folder per compose file, for Game servers
 }
 # To add a whole new action: add one entry to $Global:ToolCatalog, then one
 # case to the switch in Show-ServerScreen. Those are the only two places.
@@ -947,6 +948,7 @@ $Global:ToolCatalog = @(
     @{ Key = "ssh";      Label = "Connect (SSH)" },
     @{ Key = "deploy";   Label = "Deploy site" },
     @{ Key = "btop";     Label = "Live stats (btop)" },
+    @{ Key = "games";    Label = "Game servers" },
     @{ Key = "pihole";   Label = "Pi-hole" },
     @{ Key = "shutdown"; Label = "Shutdown" }
 )
@@ -1126,6 +1128,9 @@ function Show-ServerScreen($server) {
                 "deploy" {
                     [Console]::CursorVisible = $true
                     Invoke-DeployMenu $server $t
+                }
+                "games" {
+                    Show-GamesScreen $server $t
                 }
                 "pihole" {
                     Show-PiholeMenu $server $t
@@ -1354,6 +1359,558 @@ function Invoke-DeployMenu($server, $t) {
             ssh $target $remoteCmd
             Pause-Screen $t
             return
+        }
+    }
+}
+
+# ---------------- Game servers ----------------
+# Finds every game server on a box, running or not, and opens a tool menu that
+# depends on the game. What a game offers is $Global:GameCatalog; what each
+# tool runs on the server is $Global:GameScript.
+
+# Needs: "up" / "down" hides a tool unless the server is in that state.
+$Global:GameCatalog = @(
+    @{ Key = "minecraft"; Label = "Minecraft"; Image = "itzg/minecraft-server"; Tools = @(
+        @{ Key = "players";  Label = "Players online";      Needs = "up" },
+        @{ Key = "mobs";     Label = "Mobs loaded";         Needs = "up" },
+        @{ Key = "perf";     Label = "Performance";         Needs = "up" },
+        @{ Key = "say";      Label = "Send a chat message"; Needs = "up" },
+        @{ Key = "console";  Label = "Server console";      Needs = "up" },
+        @{ Key = "log";      Label = "Live log";            Needs = "up" },
+        @{ Key = "backups";  Label = "Backups";             Needs = "any" },
+        @{ Key = "start";    Label = "Start";               Needs = "down" },
+        @{ Key = "restart";  Label = "Restart";             Needs = "up" },
+        @{ Key = "stop";     Label = "Stop";                Needs = "up" }
+    ) },
+    # no remote console exists for Valheim, so no mobs, chat or console here
+    @{ Key = "valheim"; Label = "Valheim"; Image = "lloesche/valheim-server"; Tools = @(
+        @{ Key = "players";  Label = "Players online";      Needs = "up" },
+        @{ Key = "perf";     Label = "Performance";         Needs = "up" },
+        @{ Key = "log";      Label = "Live log";            Needs = "up" },
+        @{ Key = "backups";  Label = "Backups";             Needs = "any" },
+        @{ Key = "start";    Label = "Start";               Needs = "down" },
+        @{ Key = "restart";  Label = "Restart";             Needs = "up" },
+        @{ Key = "stop";     Label = "Stop";                Needs = "up" }
+    ) }
+)
+
+# Bash, run on the server. {C} = container, {D} = its compose folder.
+# Output is one record per line, fields split by "|".
+$Global:GameScript = @{
+
+    # name|game|folder|memory setting|state|health|reply to "list"
+    Find = @'
+emit() {
+  local st h pl=""
+  st=$(docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null) || st=absent
+  h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$1" 2>/dev/null)
+  if [ "$2" = minecraft ] && [ "$st" = running ]; then
+    pl=$(timeout 6 docker exec "$1" rcon-cli list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tr -d '\r|' | tr '\n' ' ')
+  fi
+  echo "$1|$2|$3|$4|$st|$h|$pl"
+}
+game() { case "$1" in {IMAGES} *) return 1;; esac; }
+seen=" "
+for d in {DIRS}; do
+  f="$d/compose.yml"; [ -f "$f" ] || continue
+  mem=$(grep -oE '\bMEMORY[:=] *"?[0-9]+[GgMm]' "$f" | grep -oE '[0-9]+[GgMm]$' | head -1)
+  while read -r img name; do
+    g=$(game "$img") || continue
+    seen="$seen$name "; emit "$name" "$g" "${d%/}" "$mem"
+  done < <(awk '$1=="image:"{i=$2} $1=="container_name:"{print i, $2}' "$f" | tr -d "\"'\r")
+done
+while read -r name img; do
+  g=$(game "$img") || continue
+  case "$seen" in *" $name "*) continue;; esac
+  emit "$name" "$g" "" ""
+done < <(docker ps -a --format '{{.Names}} {{.Image}}')
+true
+'@
+
+    # name|dimension|x y z|health
+    MinecraftPlayers = @'
+r() { timeout 10 docker exec {C} rcon-cli "$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tr -d '\r'; }
+l=$(r list | tr '\n' ' '); case "$l" in *online:*) echo "#ok";; *) exit 0;; esac
+echo "${l##*online:}" | tr ',' '\n' | grep -oE '[A-Za-z0-9_]+ *$' | tr -d ' ' | while read -r p; do
+  dim=$(r "data get entity $p Dimension" < /dev/null | grep -oE '"[^"]+"' | tail -1 | tr -d '"')
+  pos=$(r "data get entity $p Pos" < /dev/null | grep -oE '\[-?[0-9][^]]*\]' | tail -1 | tr -d '[]d,' | awk '{printf "%d %d %d",$1,$2,$3}')
+  hp=$(r "data get entity $p Health" < /dev/null | grep -oE '[0-9.]+f *$' | tr -d 'f ')
+  echo "$p|$dim|$pos|$hp"
+done
+'@
+
+    # Valheim answers no queries, so this replays joins and leaves from the log
+    ValheimPlayers = @'
+docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' {C})" {C} 2>&1 | tr -d '\r' | awk '
+  /Game server connected/       { split("",on); split("",nm); id="" }
+  /Got handshake from client/   { id=$NF; on[id]=1 }
+  /Got character ZDOID from/    { n=$0; sub(/.*ZDOID from /,"",n); sub(/ : .*/,"",n)
+                                  for (k in nm) if (nm[k]==n) next
+                                  if (id in on && !(id in nm)) nm[id]=n }
+  /Closing socket/              { delete on[$NF]; delete nm[$NF] }
+  END { print "#ok"; for (k in on) print ((k in nm) ? nm[k] : "joining ...") "|||" }'
+'@
+
+    # count|type id. Modded servers have an entity list command; vanilla does
+    # not, so there each mob type in the server jar is counted in one batch.
+    MinecraftMobs = @'
+r() { timeout 20 docker exec -i {C} rcon-cli 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/^\(> \)*//' | tr -d '\r'; }
+dims="minecraft:overworld minecraft:the_nether minecraft:the_end"
+more=$(echo 'execute as @a run data get entity @s Dimension' | r | grep -oE '"[a-z0-9_.-]+:[a-z0-9_./-]+"' | tr -d '"')
+dims=$(printf '%s\n' $dims $more | sort -u)
+for cmd in neoforge forge; do
+  out=$(for d in $dims; do echo "execute in $d run $cmd entity list"; done | r)
+  if echo "$out" | grep -q '^ *Total:'; then
+    echo "#ok"
+    echo "$out" | awk 'match($0,/^ *[0-9]+: [a-z0-9_.-]+:/){n=$1; sub(/:$/,"",n); c[$2]+=n} END{for(t in c) print c[t] "|" t}' | grep -v '|minecraft:player$' | sort -t'|' -k1,1nr -k2
+    exit 0
+  fi
+done
+src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' {C})
+jar=$(ls -t "$src"/versions/*/server-*.jar 2>/dev/null | head -1); [ -n "$jar" ] || exit 0
+types=$(python3 -c "
+import re, sys, zipfile
+hits = (re.fullmatch(r'data/minecraft/loot_tables?/entities/([a-z_]+)\.json', n) for n in zipfile.ZipFile(sys.argv[1]).namelist())
+print(' '.join(sorted({m.group(1) for m in hits if m} - {'player', 'armor_stand', 'mannequin'} | {'item'})))" "$jar")
+res=$(for t in $types; do echo "execute if entity @e[type=$t]"; done | r | grep -E '^Test (passed|failed)')
+[ "$(echo "$res" | wc -l)" = "$(echo $types | wc -w)" ] || exit 0
+echo "#ok"
+paste -d'|' <(echo "$res" | sed -E 's/.*[Cc]ount: *([0-9]+).*/\1/; s/^Test failed.*/0/') <(printf 'minecraft:%s\n' $types) | grep -v '^0|' | sort -t'|' -k1,1nr -k2
+'@
+
+    # key|value
+    Performance = @'
+r() { timeout 10 docker exec {C} rcon-cli "$1" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tr -d '\r' | tr '\n' ' '; }
+docker stats --no-stream --format 'cpu|{{.CPUPerc}}
+mem|{{.MemUsage}}' {C}
+echo "started|$(docker inspect -f '{{.State.StartedAt}}' {C})"
+echo "free|$(free -m | awk '/^Mem:/{print $7}')"
+echo "cores|$(nproc)"
+if [ "{GAME}" = minecraft ]; then
+  q=$(r "tick query")
+  ms=$(echo "$q" | grep -oE 'per tick: [0-9.]+' | grep -oE '[0-9.]+$')
+  [ -n "$ms" ] || ms=$(r "forge tps" | grep -oE 'Overall.*' | grep -oE '[0-9.]+ ?ms' | tail -1 | tr -d ' ms')
+  echo "mspt|$ms"
+  echo "p95|$(echo "$q" | grep -oE 'P95: [0-9.]+' | grep -oE '[0-9.]+$')"
+fi
+'@
+
+    # date|name, newest first. Read from the compose file, so it also works
+    # while the server is down.
+    Backups = @'
+f="{D}/compose.yml"; [ -f "$f" ] || exit 0
+b=$(tr -d "\"'\r" < "$f" | awk '$1=="-"{n=split($2,p,":"); if(p[2]=="/backups") b=p[1]; if(p[2]=="/config" && b=="") b=p[1] "/backups"} END{print b}')
+echo "#ok"; [ -n "$b" ] && [ -d "$b" ] || exit 0
+echo "#dir|$b"
+find "$b" -mindepth 1 -maxdepth 1 ! -name '.*' ! -type l -printf '%TY-%Tm-%Td %TH:%TM|%f\n' | sort -t'|' -k2 -r | head -60
+'@
+
+    Free = @'
+free -m | awk '/^Mem:/{print $7}'
+'@
+}
+
+# Sends a script as base64: quotes survive PowerShell 5.1's argument passing,
+# and the CRs this CRLF file puts in the text above never reach bash.
+# $null means the box did not answer.
+function Get-RemoteCommand($script) {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($script -replace "`r", ""))
+    return "echo " + [Convert]::ToBase64String($bytes) + " | base64 -d | bash"
+}
+
+function Invoke-Remote($server, $script) {
+    $target = $server.User + "@" + $server.IP
+    $raw = ssh -o BatchMode=yes -o ConnectTimeout=6 $target (Get-RemoteCommand $script) 2>$null
+    if ($LASTEXITCODE -eq 255) { return $null }
+    return ,@($raw | Where-Object { $_ })
+}
+
+function Expand-GameScript($name, $game) {
+    return $Global:GameScript[$name].Replace("{C}", $game.Name).Replace("{D}", $game.Dir).Replace("{GAME}", $game.Game)
+}
+
+# Data rows only, or $null when the script never reached its "#ok" line - that
+# keeps "nobody is on" apart from "the server did not answer".
+function Get-GameRows($server, $game, $name) {
+    $lines = Invoke-Remote $server (Expand-GameScript $name $game)
+    if ($null -eq $lines -or $lines -notcontains "#ok") { return $null }
+    return ,@($lines | Where-Object { $_ -ne "#ok" })
+}
+
+function Get-GameType($key) {
+    foreach ($g in $Global:GameCatalog) { if ($g.Key -eq $key) { return $g } }
+    return $null
+}
+
+# $null = box unreachable, empty = no game servers on it.
+function Get-GameServers($server) {
+    $images = ""
+    foreach ($g in $Global:GameCatalog) { $images += $g.Image + "|" + $g.Image + ":*) echo " + $g.Key + ";; " }
+    $script = $Global:GameScript.Find.Replace("{IMAGES}", $images).Replace("{DIRS}", $Global:Cmd.ComposeDirs)
+    $lines = Invoke-Remote $server $script
+    if ($null -eq $lines) { return $null }
+    $list = @()
+    foreach ($line in $lines) {
+        $f = $line -split '\|'
+        if ($f.Count -lt 7) { continue }
+        # these two end up inside remote commands
+        if ($f[0] -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*$') { continue }
+        if ($f[2] -notmatch '^[A-Za-z0-9_./-]*$') { continue }
+        $on = $null; $max = $null
+        if ($f[6] -match '(\d+)\D+?(\d+) players online') { $on = [int]$matches[1]; $max = [int]$matches[2] }
+        $list += @{ Name = $f[0]; Game = $f[1]; Dir = $f[2]; Memory = $f[3]; State = $f[4]; Health = $f[5]; Online = $on; Max = $max }
+    }
+    return ,@($list | Sort-Object @{Expression={$_.State -ne "running"}}, @{Expression={$_.Name}})
+}
+
+function Test-GameUp($game) { return ($game.State -eq "running" -or $game.State -eq "restarting") }
+
+function Get-GameStateSegment($game, $t) {
+    if ($game.State -eq "restarting") { return (Seg "▒ CRASHING" $t.Danger) }
+    if ($game.State -ne "running")    { return (Seg "░ OFFLINE" $t.Danger) }
+    if ($null -ne $game.Online)       { return (Seg ("█ ONLINE  " + $game.Online + "/" + $game.Max + " on") $t.Success) }
+    # Valheim has no player query, so running is all there is to say
+    if ($game.Game -ne "minecraft")   { return (Seg "█ RUNNING" $t.Success) }
+    if ($game.Health -eq "starting")  { return (Seg "▒ STARTING" $t.Warn) }
+    return (Seg "▒ NOT ANSWERING" $t.Warn)
+}
+
+# Scrolling read-only list. $load returns @{ Rows; Note } or $null on failure;
+# a row is an array of segments. [R] runs $load again.
+function Show-GameList($title, $server, $game, $load, $t) {
+    $top  = 0
+    $data = $null
+    $dirty = $true
+    while ($true) {
+        $t = Get-Theme
+        if ($dirty) {
+            Show-EntryHeader $title $t
+            Write-TextRow ("   ░▒▓ Asking " + $game.Name + " ...") $t $t.Warn
+            Write-PanelBottom $t
+            $data  = & $load $server $game $t
+            $dirty = $false
+            $top   = 0
+        }
+        $rows = @()
+        if ($null -ne $data) { $rows = @($data.Rows) }
+        $page = [Math]::Max(5, $Host.UI.RawUI.WindowSize.Height - 22)
+        $maxTop = [Math]::Max(0, $rows.Count - $page)
+        if ($top -gt $maxTop) { $top = $maxTop }
+
+        Show-EntryHeader $title $t
+        if ($null -eq $data) {
+            Write-TextRow ("   ░ No answer from " + $game.Name + ".") $t $t.Danger
+            Write-TextRow "   ░ It may still be starting up - [R] tries again." $t $t.Shadow
+        } else {
+            Write-TextRow ("   ▓ " + $data.Note) $t $t.Accent
+            $last = [Math]::Min($rows.Count, $top + $page) - 1
+            for ($i = $top; $i -le $last; $i++) { Write-Row $rows[$i].Segs $t }
+            if ($rows.Count -gt $page) {
+                Write-TextRow ("   ░ showing {0}-{1} of {2}" -f ($top + 1), ($last + 1), $rows.Count) $t $t.Shadow
+            }
+        }
+        Write-PanelBottom $t
+        Write-Host ""
+        Write-PanelTop $t
+        Write-TextRow " ▓ [Up/Dn] Scroll    [R] Refresh    [B] Back" $t $t.Text
+        Write-PanelBottom $t
+
+        $key = Read-NavKey
+        if ($key -eq "B" -or $key -eq "Escape" -or $key -eq "Enter") { return }
+        if ($key -eq "R")        { $dirty = $true }
+        if ($key -eq "Up")       { if ($top -gt 0) { $top-- } }
+        if ($key -eq "Down")     { if ($top -lt $maxTop) { $top++ } }
+        if ($key -eq "PageUp")   { $top = [Math]::Max(0, $top - $page) }
+        if ($key -eq "PageDown") { $top = [Math]::Min($maxTop, $top + $page) }
+    }
+}
+
+# "minecraft:zombie_villager" -> "Zombie villager"
+function Format-GameId($id) {
+    $s = (($id -split ':')[-1] -replace '[_/]', ' ').Trim()
+    if (-not $s) { return $id }
+    return $s.Substring(0, 1).ToUpper() + $s.Substring(1)
+}
+
+function Get-GamePlayers($server, $game, $t) {
+    $name = "MinecraftPlayers"
+    if ($game.Game -eq "valheim") { $name = "ValheimPlayers" }
+    $lines = Get-GameRows $server $game $name
+    if ($null -eq $lines) { return $null }
+    $rows = @()
+    foreach ($line in $lines) {
+        $f = $line -split '\|'
+        $where = ""
+        if ($f[1]) { $where = Format-GameId $f[1] }
+        $hp = ""
+        if ($f[3]) { $hp = [string][Math]::Ceiling([double]::Parse($f[3], [Globalization.CultureInfo]::InvariantCulture)) + " hp" }
+        $rows += @{ Segs = @(
+            (Seg ("   " + (Fit $f[0] 18)) $t.Text),
+            (Seg (Fit $where 15) $t.Shadow),
+            (Seg (Fit $f[2] 18) $t.Text),
+            (Seg $hp $t.Success)
+        ) }
+    }
+    $note = "Nobody is on."
+    if ($rows.Count -gt 0) { $note = [string]$rows.Count + " online" }
+    return @{ Rows = $rows; Note = $note }
+}
+
+function Get-GameMobs($server, $game, $t) {
+    $lines = Get-GameRows $server $game "MinecraftMobs"
+    if ($null -eq $lines) { return $null }
+    $rows = @(); $total = 0
+    foreach ($line in $lines) {
+        $f = $line -split '\|'
+        $n = [int]$f[0]
+        $total += $n
+        $rows += @{ Segs = @(
+            (Seg ("{0,8}  " -f $n) $t.Accent),
+            (Seg (Fit (Format-GameId $f[1]) 30) $t.Text),
+            (Seg (Fit ($f[1] -split ':')[0] 20) $t.Shadow)
+        ) }
+    }
+    return @{ Rows = $rows; Note = ("{0:N0} loaded, {1} kinds (only areas that are loaded)" -f $total, $rows.Count) }
+}
+
+function Get-GameBackups($server, $game, $t) {
+    $lines = Get-GameRows $server $game "Backups"
+    if ($null -eq $lines) { return $null }
+    $rows = @(); $dir = $null
+    foreach ($line in $lines) {
+        $f = $line -split '\|'
+        if ($f[0] -eq "#dir") { $dir = $f[1]; continue }
+        $rows += @{ Segs = @( (Seg ("   " + (Fit $f[1] 40)) $t.Text), (Seg $f[0] $t.Shadow) ) }
+    }
+    $note = "No backups are set up for this server."
+    if ($dir) { $note = [string]$rows.Count + " backups, newest first" }
+    if ($rows.Count -ge 60) { $note = "Newest 60 backups" }
+    return @{ Rows = $rows; Note = $note }
+}
+
+function Get-GamePerf($server, $game, $t) {
+    $lines = Invoke-Remote $server (Expand-GameScript "Performance" $game)
+    if ($null -eq $lines) { return $null }
+    $v = @{}
+    foreach ($line in $lines) { $f = $line -split '\|', 2; if ($f.Count -eq 2) { $v[$f[0]] = $f[1].Trim() } }
+    if (-not $v.cpu) { return $null }
+    $inv  = [Globalization.CultureInfo]::InvariantCulture
+    $rows = @()
+    $note = "Running"
+    if ($v.mspt) {
+        $ms  = [double]::Parse($v.mspt, $inv)
+        $tps = 20.0
+        if ($ms -gt 50) { $tps = 1000 / $ms }
+        $color = $t.Success; $note = "Running at full speed"
+        if ($tps -lt 19) { $color = $t.Warn;   $note = "Running a bit slow" }
+        if ($tps -lt 15) { $color = $t.Danger; $note = "Lagging" }
+        $rows += @{ Segs = @( (Seg "   ▓ Speed       : " $t.Text), (Seg ("{0:N1} of 20 TPS" -f $tps) $color) ) }
+        $rows += @{ Segs = @( (Seg ("   ▓ Tick time   : {0:N1} ms  (lag starts at 50)" -f $ms) $t.Text) ) }
+        if ($v.p95) { $rows += @{ Segs = @( (Seg ("   ▓ Slow ticks  : " + $v.p95 + " ms  (1 in 20 is slower)") $t.Text) ) } }
+    } elseif ($game.Game -eq "minecraft") {
+        $note = "Running, but the console is not answering"
+    }
+    $cpu = [double]::Parse(($v.cpu -replace '%', ''), $inv)
+    $rows += @{ Segs = @( (Seg ("   ▓ CPU         : {0:N1} of {1} cores" -f ($cpu / 100), $v.cores) $t.Text) ) }
+    $rows += @{ Segs = @( (Seg ("   ▓ Memory      : " + (($v.mem -split '/')[0].Trim() -replace 'iB', 'B')) $t.Text) ) }
+    $rows += @{ Segs = @( (Seg ("   ▓ Free on box : {0:N1} GB" -f ([int]$v.free / 1024)) $t.Text) ) }
+    $began = [datetime]::MinValue
+    if ([datetime]::TryParse($v.started, $inv, [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$began)) {
+        $up = [datetime]::UtcNow - $began
+        $rows += @{ Segs = @( (Seg ("   ▓ Up for      : {0}d {1}h {2}m" -f [int][Math]::Floor($up.TotalDays), $up.Hours, $up.Minutes) $t.Text) ) }
+    }
+    return @{ Rows = $rows; Note = $note }
+}
+
+function Send-GameMessage($server, $game, $t) {
+    Show-EntryHeader "SEND A CHAT MESSAGE" $t
+    Write-TextRow ("   ▓ Everyone on " + $game.Name + " will see it.") $t $t.Text
+    Write-TextRow "   ░ [Esc] backs out" $t $t.Shadow
+    Write-PanelBottom $t
+    $msg = Read-Field "Message" "" $t
+    if ($null -eq $msg) { return }
+    $quoted = "'say " + $msg.Replace("'", "'\''") + "'"
+    $out = Invoke-Remote $server ("timeout 10 docker exec " + $game.Name + " rcon-cli " + $quoted + " >/dev/null 2>&1 && echo sent")
+    Write-Host ""
+    if ($null -ne $out -and $out -contains "sent") { Write-Host "  █ Sent." -ForegroundColor $t.Success }
+    else { Write-Host "  ░ Not sent - the server did not answer." -ForegroundColor $t.Danger }
+    Pause-Screen $t
+}
+
+function Get-GamePowerCommand($game, $action) {
+    if (-not $game.Dir) { return "docker " + $action + " " + $game.Name }
+    $verb = @{ start = "up -d"; stop = "stop"; restart = "restart" }[$action]
+    return "cd " + $game.Dir + " && docker compose " + $verb
+}
+
+# Who is on is checked fresh here, not taken from the menu: stopping a server
+# under someone is the one mistake this screen exists to prevent.
+# $false means the user backed out and nothing was run.
+function Invoke-GamePower($server, $game, $action, $t) {
+    $title = $action.ToUpper() + " SERVER"
+    Show-EntryHeader $title $t
+    Write-TextRow "   ░▒▓ Checking first ..." $t $t.Warn
+    Write-PanelBottom $t
+
+    $warn = @(); $info = @()
+    if ($action -eq "start") {
+        $free = Invoke-Remote $server $Global:GameScript.Free
+        if ($null -ne $free -and $free.Count -gt 0) {
+            $gb = [int]$free[0] / 1024
+            $info += ("Free memory on the box: {0:N1} GB" -f $gb)
+            if ($game.Memory -match '^(\d+)([GgMm])$') {
+                $need = [double]$matches[1]
+                if ($matches[2] -match '[Mm]') { $need = $need / 1024 }
+                $info += ("This server is set to use: {0:N1} GB, plus some overhead" -f $need)
+                # Java uses a few GB past its setting once a modded world is loaded
+                if ($gb -lt $need + 3) { $warn += "That may not fit. The box could run out of memory." }
+            }
+        }
+    } else {
+        $who = Get-GamePlayers $server $game $t
+        if ($null -eq $who)               { $warn += "Could not check who is on." }
+        elseif (@($who.Rows).Count -gt 0) {
+            $names = @($who.Rows | ForEach-Object { $_.Segs[0].Text.Trim() }) -join ", "
+            $warn += [string]@($who.Rows).Count + " ON RIGHT NOW: " + $names
+        }
+        else { $info += "Nobody is on." }
+    }
+
+    Show-EntryHeader $title $t
+    Write-TextRow ("   ▓ " + $game.Name) $t $t.Text
+    foreach ($l in $info) { Write-TextRow ("   ▓ " + $l) $t $t.Text }
+    foreach ($l in $warn) { Write-TextRow ("   █ " + $l) $t $t.Danger }
+    Write-TextRow "   ░ [Esc] or [n] backs out" $t $t.Shadow
+    Write-PanelBottom $t
+    $verb = $action.Substring(0, 1).ToUpper() + $action.Substring(1)
+    if (-not (Read-Confirm ($verb + " " + $game.Name + "?") $t)) { return $false }
+
+    Write-Host ""
+    if ($action -ne "start") { Write-Host "  ▓ Saving and shutting down can take a few minutes ..." -ForegroundColor $t.Text }
+    $target = $server.User + "@" + $server.IP
+    ssh -o BatchMode=yes -o ConnectTimeout=6 $target (Get-GamePowerCommand $game $action) | Out-Host
+    $ok = ($LASTEXITCODE -eq 0)
+    Write-Host ""
+    if ($ok) { Write-Host ("  █ " + $verb + " done.") -ForegroundColor $t.Success }
+    else     { Write-Host ("  ░ " + $verb + " failed - the lines above say why.") -ForegroundColor $t.Danger }
+    Pause-Screen $t
+    return $true
+}
+
+function Invoke-GameTool($server, $game, $key, $t) {
+    $target = $server.User + "@" + $server.IP
+    switch ($key) {
+        "players" { Show-GameList "PLAYERS ONLINE" $server $game ${function:Get-GamePlayers} $t }
+        "mobs"    { Show-GameList "MOBS LOADED"    $server $game ${function:Get-GameMobs}    $t }
+        "perf"    { Show-GameList "PERFORMANCE"    $server $game ${function:Get-GamePerf}    $t }
+        "backups" { Show-GameList "BACKUPS"        $server $game ${function:Get-GameBackups} $t }
+        "say"     { Send-GameMessage $server $game $t }
+        "console" {
+            Enter-AppConsole
+            Clear-Host
+            Write-Host ("  ▓ " + $game.Name + " console - type a command like: list") -ForegroundColor $t.Accent
+            Write-Host "  ▓ [Ctrl+C] comes back here. The server keeps running." -ForegroundColor $t.Accent
+            ssh -t $target ("docker exec -it " + $game.Name + " rcon-cli")
+            Exit-AppConsole
+        }
+        "log" {
+            Enter-AppConsole
+            Clear-Host
+            Write-Host "  ▓ Live log - [Ctrl+C] comes back here. The server keeps running." -ForegroundColor $t.Accent
+            ssh -t $target ("docker logs -f --tail 100 " + $game.Name)
+            Exit-AppConsole
+        }
+    }
+}
+
+function Show-GameMenu($server, $game, $t) {
+    $sel = 0
+    while ($true) {
+        $t     = Get-Theme
+        $type  = Get-GameType $game.Game
+        $state = "down"
+        if (Test-GameUp $game) { $state = "up" }
+        $tools = @($type.Tools | Where-Object { $_.Needs -eq "any" -or $_.Needs -eq $state })
+        if ($sel -gt $tools.Count) { $sel = $tools.Count }
+
+        Show-EntryHeader $game.Name.ToUpper() $t
+        Write-Row @( (Seg ("   ▓ " + (Fit $type.Label 14)) $t.Text), (Get-GameStateSegment $game $t) ) $t
+        Write-PanelMid $t
+        for ($i = 0; $i -le $tools.Count; $i++) {
+            $label = "Back"
+            if ($i -lt $tools.Count) { $label = $tools[$i].Label }
+            if ($i -eq $sel) { $marker = "██ " } else { $marker = "   " }
+            Write-Row @( (Seg $marker $t.Accent), (Seg ("[{0}] {1}" -f ($i + 1), $label) $t.Text) ) $t -Selected:($i -eq $sel)
+        }
+        Write-PanelBottom $t
+        Write-Host ""
+        Write-PanelTop $t
+        Write-TextRow " ▓ [Up/Dn] Move    [Enter] Run    [B] Back" $t $t.Text
+        Write-PanelBottom $t
+
+        $key = Read-NavKey
+        if ($key -eq "B" -or $key -eq "Escape") { return }
+        if ($key -eq "Up")   { if ($sel -gt 0) { $sel-- } }
+        if ($key -eq "Down") { if ($sel -lt $tools.Count) { $sel++ } }
+        if ($key -eq "Enter") {
+            if ($sel -ge $tools.Count) { return }
+            $tool = $tools[$sel].Key
+            if (@("start", "stop", "restart") -contains $tool) {
+                # once it ran, the state - and with it this menu - is stale
+                if (Invoke-GamePower $server $game $tool $t) { return }
+            } else {
+                Invoke-GameTool $server $game $tool $t
+            }
+        }
+    }
+}
+
+function Show-GamesScreen($server, $t) {
+    $sel   = 0
+    $games = $null
+    $dirty = $true
+    while ($true) {
+        $t = Get-Theme
+        if ($dirty) {
+            Show-EntryHeader "GAME SERVERS" $t
+            Write-TextRow ("   ░▒▓ Looking on " + $server.Name + " ...") $t $t.Warn
+            Write-PanelBottom $t
+            $games = Get-GameServers $server
+            $dirty = $false
+        }
+        $count = @($games).Count
+        if ($null -eq $games) { $count = 0 }
+        if ($sel -ge $count) { $sel = [Math]::Max(0, $count - 1) }
+
+        Show-EntryHeader "GAME SERVERS" $t
+        if ($null -eq $games) {
+            Write-TextRow ("   ░ " + $server.Name + " did not answer.") $t $t.Danger
+        } elseif ($count -eq 0) {
+            Write-TextRow "   ░ No game servers on this box." $t $t.Warn
+        }
+        for ($i = 0; $i -lt $count; $i++) {
+            if ($i -eq $sel) { $marker = "██ " } else { $marker = "   " }
+            Write-Row @(
+                (Seg $marker $t.Accent),
+                (Seg ("[{0}] " -f ($i + 1)) $t.Text),
+                (Seg (Fit $games[$i].Name 32) $t.Text),
+                (Get-GameStateSegment $games[$i] $t)
+            ) $t -Selected:($i -eq $sel)
+        }
+        Write-PanelBottom $t
+        Write-Host ""
+        Write-PanelTop $t
+        Write-TextRow " ▓ [Up/Dn] Move    [Enter] Open    [R] Refresh    [B] Back" $t $t.Text
+        Write-PanelBottom $t
+
+        $key = Read-NavKey
+        if ($key -eq "B" -or $key -eq "Escape") { return }
+        if ($key -eq "R")    { $dirty = $true }
+        if ($key -eq "Up")   { if ($sel -gt 0) { $sel-- } }
+        if ($key -eq "Down") { if ($sel -lt $count - 1) { $sel++ } }
+        if ($key -eq "Enter" -and $count -gt 0) {
+            Show-GameMenu $server $games[$sel] $t
+            $dirty = $true
         }
     }
 }

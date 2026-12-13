@@ -92,6 +92,7 @@ Per server, under the `ACTIONS` tab. **These are the hardcoded, personal part.**
 | **Connect (SSH)** | `ssh -t user@host` | Nothing beyond a reachable `sshd` |
 | **Deploy site** | lists `/var/www/sites/*`, then `cd <picked> && git pull` | Sites live in that path, each one a git checkout with a remote |
 | **Live stats (btop)** | `ssh -t user@host btop` | `btop` installed on the server |
+| **Game servers** | submenu — every game server on the box, with tools per game | docker compose folders under `/srv/*/compose`, `itzg/minecraft-server` or `lloesche/valheim-server` images |
 | **Pi-hole** | submenu — status, live dashboard, web UI | a `pihole` container on the host |
 | **Shutdown** | `sudo shutdown now`, behind a y/n confirm | Passwordless sudo, or you type a password |
 
@@ -100,7 +101,7 @@ Only the first is portable. The rest encode decisions I made on the server.
 ### Picking which tools a server gets
 
 Not every box runs everything — a NAS has no site deploys and no Pi-hole. The **TOOLS**
-tab on a server is a checklist of the five actions above:
+tab on a server is a checklist of the actions above:
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -109,6 +110,7 @@ tab on a server is a checklist of the five actions above:
 │   [█] Connect (SSH)         ssh                              │
 │██ [ ] Deploy site           deploy                           │
 │   [█] Live stats (btop)     btop                             │
+│   [█] Game servers          games                            │
 │   [ ] Pi-hole               pihole                           │
 │   [█] Shutdown              shutdown                         │
 └──────────────────────────────────────────────────────────────┘
@@ -117,6 +119,46 @@ tab on a server is a checklist of the five actions above:
 `Enter` or `Space` toggles, and the ACTIONS tab updates on the same keypress. It saves to
 the server's `Tools` array in the config. **A server with no `Tools` key gets everything**,
 so nothing has to be migrated.
+
+---
+
+## ░▒▓█ Game servers █▓▒░
+
+Lists every game server on the box, including the ones that are switched off:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  GAME SERVERS                                                │
+├──────────────────────────────────────────────────────────────┤
+│██ [1] minecraft-modded                █ ONLINE  4/20 on      │
+│   [2] minecraft-vanilla               █ ONLINE  0/20 on      │
+│   [3] valheim                         ░ OFFLINE              │
+└──────────────────────────────────────────────────────────────┘
+```
+
+Pick one and the menu depends on the game and on whether it is running:
+
+| Tool | Minecraft | Valheim |
+|---|---|---|
+| **Players online** | name, dimension, coordinates, health | names, worked out from the log |
+| **Mobs loaded** | count per kind, modded mobs included | — |
+| **Performance** | TPS, tick time, CPU, memory, uptime | CPU, memory, uptime |
+| **Send a chat message** | yes | — |
+| **Server console** | yes | — |
+| **Live log** | yes | yes |
+| **Backups** | yes | yes |
+| **Start / Restart / Stop** | yes | yes |
+
+Valheim has no remote console, which is why its list is shorter.
+
+**Nothing is configured.** Servers are found by docker image, from the compose files and from
+`docker ps`, so a new one shows up by itself. There is no RCON password here either: commands
+go through `docker exec <container> rcon-cli`, which already has it.
+
+**Restart and Stop check who is on first** and name them before asking. Start compares the
+server's memory setting with what the box has free.
+
+A new game is one entry in `$Global:GameCatalog` — its docker image and its tools.
 
 ---
 
@@ -360,6 +402,7 @@ $Global:Cmd = @{
     Shutdown  = "sudo shutdown now"
     PiholeTui = "~/.local/bin/pihole-tui"  # installed by pihole-tui/install.sh
     Pihole    = "pihole"                   # docker container name
+    ComposeDirs = "/srv/*/compose/*"       # one folder per compose file, for Game servers
 }
 ```
 
@@ -415,7 +458,7 @@ NAS runs neither the deploys nor Pi-hole. Everything else is welded in on purpos
 - Port 22 only — no per-server SSH port or identity file
 - What each action runs is hardcoded — deliberately, see below. Which actions a server shows is configurable
 - The Pi-hole dashboard assumes a container named `pihole` on the same host
-- No reboot action, no Docker controls
+- No reboot action, and no Docker controls beyond the game servers
 - The `INFO` tab shows the config entry, not live facts from the host
 - No output history — once a command scrolls past, it's gone
 - Windows only, and really conhost only

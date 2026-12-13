@@ -16,6 +16,7 @@
             "Tools": [
                 "ssh",
                 "btop",
+                "games",
                 "shutdown"
             ]
         }
