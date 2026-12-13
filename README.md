@@ -309,7 +309,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "path\to\Homelab-tui.ps1
 | `T` | Cycle theme without leaving the current screen |
 | `R` | Re-ping every server |
 | `PgUp` `PgDn` | Font size (also `]` and `[`) |
-| `B` / `Esc` | Back |
+| `B` / `Esc` / `Ctrl+C` | Back — also how to leave the live log and the server console |
 | `Q` | Quit |
 
 ---

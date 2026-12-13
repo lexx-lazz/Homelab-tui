@@ -196,6 +196,15 @@ function Exit-AppConsole {
     Set-ConsoleFontSize $Global:FontSize
     Set-WindowFit
     [Console]::CursorVisible = $false
+    # ssh puts the console mode back to what it thinks is normal
+    Set-CtrlCAsKey $true
+    # a second Ctrl+C on the way out must not also leave the menu
+    try { $Host.UI.RawUI.FlushInputBuffer() } catch { }
+}
+
+# Off, Ctrl+C is a signal that ends this script, even while it waits for ssh.
+function Set-CtrlCAsKey([bool]$on) {
+    try { [Console]::TreatControlCAsInput = $on } catch { }
 }
 
 function Test-MenuFits {
@@ -532,10 +541,14 @@ function Find-ServerCandidates {
 
 # ---------------- Key reading ----------------
 # Single choke point for keyboard input - everything below goes through it.
-function Get-RawKey { return $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown") }
+# AllowCtrlC: without it ReadKey answers Ctrl+C by ending the whole script.
+function Get-RawKey { return $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown,AllowCtrlC") }
 
-function Read-NavKey {
+# Ctrl+C means "back", like Escape. -Top is the first menu, where there is
+# nothing to go back to and Escape quits - there it does nothing.
+function Read-NavKey([switch]$Top) {
     $key = Get-RawKey
+    if ([int]$key.Character -eq 3) { if ($Top) { return "" } else { return "Escape" } }
     if ($key.VirtualKeyCode -eq 38) { return "Up" }
     if ($key.VirtualKeyCode -eq 40) { return "Down" }
     if ($key.VirtualKeyCode -eq 37) { return "Left" }
@@ -606,7 +619,7 @@ function Read-Field($label, $default, $t) {
     $buf = ""
     while ($true) {
         $k = Get-RawKey
-        if ($k.VirtualKeyCode -eq 27) {                       # Escape
+        if ($k.VirtualKeyCode -eq 27 -or [int]$k.Character -eq 3) {   # Escape, Ctrl+C
             [Console]::CursorVisible = $false
             Write-Host ""
             return $null
@@ -641,7 +654,7 @@ function Read-Confirm($question, $t) {
     Write-Host "[y/n] " -ForegroundColor $t.Accent -NoNewline
     while ($true) {
         $k = Get-RawKey
-        if ($k.VirtualKeyCode -eq 27) { Write-Host ""; return $false }
+        if ($k.VirtualKeyCode -eq 27 -or [int]$k.Character -eq 3) { Write-Host ""; return $false }
         $ch = "$($k.Character)".ToUpper()
         if ($ch -eq "Y") { Write-Host "y" -ForegroundColor $t.Success; return $true }
         if ($ch -eq "N") { Write-Host "n" -ForegroundColor $t.Text;    return $false }
@@ -701,7 +714,10 @@ function Edit-ServerEntry($index, $t) {
     if ($name -eq $s.Name -and $ip -eq $s.IP -and $user -eq $s.User) { return $false }
     if (-not (Read-Confirm ("Save " + $name + " (" + $user + "@" + $ip + ")?") $t)) { return $false }
 
-    $Global:Servers[$index] = @{ Name = $name; IP = $ip; User = $user }
+    # a copy, so Tools and the Pi-hole overrides survive the edit
+    $new = $s.Clone()
+    $new.Name = $name; $new.IP = $ip; $new.User = $user
+    $Global:Servers[$index] = $new
     Export-HlConfig
     Reset-StatusCache
 
@@ -1075,7 +1091,7 @@ function Show-ServerScreen($server) {
 
         $key = Read-NavKey
 
-        if ($key -eq "Q") { Export-HlConfig; [Console]::CursorVisible = $true; Clear-Host; exit }
+        if ($key -eq "Q") { Export-HlConfig; Set-CtrlCAsKey $false; [Console]::CursorVisible = $true; Clear-Host; exit }
         if ($key -eq "B" -or $key -eq "Escape") { return }
         if ($key -eq "R") { Reset-StatusCache; continue }
         if ($key -eq "PageUp"   -or $key -eq "]") { Set-FontSize ($Global:FontSize + 2); continue }
@@ -1139,10 +1155,7 @@ function Show-ServerScreen($server) {
                     [Console]::CursorVisible = $true
                     Set-ThemeConsole
                     Write-Host ""
-                    Write-Host ("  ░▒▓ Shut down " + $server.Name + "? (y/n)") -ForegroundColor $t.Danger -NoNewline
-                    Write-Host " > " -ForegroundColor $t.Accent -NoNewline
-                    $confirm = Read-Host
-                    if ($confirm -eq "y") {
+                    if (Read-Confirm ("Shut down " + $server.Name + "?") $t) {
                         ssh $target $Global:Cmd.Shutdown
                         Write-Host ""
                         Write-Host "  █ Shutdown sent." -ForegroundColor $t.Success
@@ -1495,15 +1508,26 @@ if [ "{GAME}" = minecraft ]; then
 fi
 '@
 
-    # date|name, newest first. Read from the compose file, so it also works
-    # while the server is down.
+    # date|name, newest first. Folders come from the compose file, so it also
+    # works while the server is down. /backups is the mc-backup container,
+    # /config/backups is Valheim's own, simplebackups is the Minecraft mod.
     Backups = @'
 f="{D}/compose.yml"; [ -f "$f" ] || exit 0
-b=$(tr -d "\"'\r" < "$f" | awk '$1=="-"{n=split($2,p,":"); if(p[2]=="/backups") b=p[1]; if(p[2]=="/config" && b=="") b=p[1] "/backups"} END{print b}')
-echo "#ok"; [ -n "$b" ] && [ -d "$b" ] || exit 0
-echo "#dir|$b"
-find "$b" -mindepth 1 -maxdepth 1 ! -name '.*' ! -type l -printf '%TY-%Tm-%Td %TH:%TM|%f\n' | sort -t'|' -k2 -r | head -60
+echo "#ok"
+dirs=$(tr -d "\"'\r" < "$f" | awk '$1=="-"{split($2,p,":")
+  if(p[2]=="/backups") print p[1]; if(p[2]=="/config") print p[1] "/backups"; if(p[2]=="/data") print p[1] "/simplebackups"}' | sort -u)
+for b in $dirs; do [ -d "$b" ] && echo "#dir|$b"; done
+for b in $dirs; do
+  case "$b" in
+    */simplebackups) find "$b" -name '*.zip' -printf '%TY-%Tm-%Td %TH:%TM|%f\n' 2>/dev/null;;
+    *) find "$b" -mindepth 1 -maxdepth 1 ! -name '.*' ! -type l -printf '%TY-%Tm-%Td %TH:%TM|%f\n' 2>/dev/null;;
+  esac
+done | sort -t'|' -k2 -r | head -60
 '@
+
+    # rcon-cli has its own prompt, but Ctrl+C does not leave it. No double
+    # quotes in here: PowerShell 5.1 drops them. set -f keeps a "*" as typed.
+    Console = 'set -f; while read -erp \>\  c; do [[ -z $c ]] && continue; [[ $c = exit ]] && break; history -s $c; rcon-cli $c; echo; done'
 
     Free = @'
 free -m | awk '/^Mem:/{print $7}'
@@ -1810,7 +1834,7 @@ function Invoke-GameTool($server, $game, $key, $t) {
             Clear-Host
             Write-Host ("  ▓ " + $game.Name + " console - type a command like: list") -ForegroundColor $t.Accent
             Write-Host "  ▓ [Ctrl+C] comes back here. The server keeps running." -ForegroundColor $t.Accent
-            ssh -t $target ("docker exec -it " + $game.Name + " rcon-cli")
+            ssh -t $target ("docker exec -it " + $game.Name + " bash -c '" + $Global:GameScript.Console + "'")
             Exit-AppConsole
         }
         "log" {
@@ -1922,6 +1946,7 @@ Import-HlConfig
 Initialize-Font
 
 [Console]::CursorVisible = $false
+Set-CtrlCAsKey $true
 $mainSel   = 0
 $mainTab   = 0
 $actionCol = 0     # 0 = [ + ], 1 = [ - ] on the action row
@@ -1933,9 +1958,9 @@ while ($true) {
     $onActionRow = ($mainSel -eq $count)
 
     Show-MainMenu $mainSel $mainTab $actionCol
-    $key = Read-NavKey
+    $key = Read-NavKey -Top
 
-    if ($key -eq "Q" -or $key -eq "Escape") { Export-HlConfig; [Console]::CursorVisible = $true; Clear-Host; break }
+    if ($key -eq "Q" -or $key -eq "Escape") { Export-HlConfig; Set-CtrlCAsKey $false; [Console]::CursorVisible = $true; Clear-Host; break }
     if ($key -eq "R") { Reset-StatusCache; continue }
     if ($key -eq "PageUp"   -or $key -eq "]") { Set-FontSize ($Global:FontSize + 2); continue }
     if ($key -eq "PageDown" -or $key -eq "[") { Set-FontSize ($Global:FontSize - 2); continue }
